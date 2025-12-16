@@ -1,0 +1,896 @@
+---
+title: "Análisis e interpretación funcional de datos de RNASeq procedentes de TCGA. Entrenamiento de un predictor sustitutivo de MammaPrint: Parte II"
+author: "Sara Robles López"
+date: "`r format(Sys.Date(), '%d de %B de %Y')`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(caret)
+library(mlbench)
+library(MLeval)
+library(ggplot2)
+library(caret)        
+library(randomForest)  
+library(gbm)           
+library(kernlab)      
+library(reshape2)  
+```
+
+### Cargamos y comprobamos los datos
+
+```{r 0, results='hide', message=FALSE, warning=FALSE}
+# Cargamos la matriz de características filtradas desde un archivo RDS
+filteredMat <- readRDS("./processed_data/filteredMat_MammaPrint.rds")
+
+# Convertimos la matriz en un data frame para facilitar su manipulación
+filteredMat <- as.data.frame(filteredMat)
+
+# Cargamos la información clínica de los pacientes desde un archivo RDS
+clinical <- readRDS("-/processed_data/clinical_info_MammaPrint.rds")
+
+# Cargamos la variable de respuesta que indica la clasificación de riesgo del cáncer
+# desde un archivo RDS
+riesgo <- readRDS("./processed_data/riesgo_MammaPrint.rds")
+
+# Verificamos que los datos han sido cargados correctamente mostrando la matriz filtrada
+View(filteredMat)
+
+# Exploramos el contenido de cada dataset
+str(filteredMat)  
+str(clinical)  
+str(riesgo)  
+```
+```{r 1}
+# Comprobamos las dimensiones de los datos cargados
+dim(filteredMat)  
+dim(clinical)  
+
+# Verificamos si hay valores faltantes en los datasets
+sum(is.na(filteredMat))  
+sum(is.na(clinical))  
+sum(is.na(riesgo)) 
+
+# Revisamos la distribución de la variable de respuesta
+table(riesgo)  
+
+# Comprobamos si los IDs de las muestras coinciden en todos los archivos
+all(rownames(filteredMat) == rownames(clinical)) 
+all(rownames(filteredMat) == names(riesgo))  
+```
+
+### Partición de los datos
+
+```{r 2, results='hide', message=FALSE, warning=FALSE}
+# Creamos una partición de los datos 70 - 30 para el entrenamiento y la validación
+set.seed(234)
+trainIdx <- createDataPartition(riesgo, p = 0.7, list = FALSE, times = 1)
+
+# Generamos los conjuntos de entrenamiento y validación
+dataTrain <- filteredMat[trainIdx, ]
+dataVal <- filteredMat[-trainIdx, ]
+```
+```{r 3}
+# Comprobamos de nuevo el equilibrio entre ambas clases en las particiones generadas
+table(riesgo[trainIdx])
+table(riesgo[-trainIdx])
+```
+
+### Preprocesamiento de los datos
+
+```{r 4, results='hide', message=FALSE, warning=FALSE}
+# Preprocesamos los datos, los centramos y escalamos en el dataset de entrenamiento
+preProcessPar <- preProcess(dataTrain, method = c("center", "scale"))
+
+# Aplicamos la transformación a los conjuntos de entrenamiento y validación
+trainProcessed <- predict(preProcessPar, dataTrain)
+valProcessed <- predict(preProcessPar, dataVal)
+
+# Generamos los vectores de etiquetas para clasificación
+claseTrain <- riesgo[trainIdx]
+claseVal <- riesgo[-trainIdx]
+
+# Generamos los vectores de respuesta para la regresión
+scoreTrain <- clinical$MP_score[trainIdx]
+scoreVal <- clinical$MP_score[-trainIdx]
+
+# Añadimos la variable de respuesta al dataset procesado para clasificación
+trainProcessed_class <- cbind(claseTrain, trainProcessed)
+valProcessed_class <- cbind(claseVal, valProcessed)
+
+# Añadimos la variable de respuesta al dataset procesado para regresión
+trainProcessed_reg <- cbind(scoreTrain, trainProcessed)
+
+# Convertimos la variable de respuesta de clasificación en factor con niveles 
+# "BajoRiesgo" y "AltoRiesgo"
+trainProcessed_class$claseTrain <- factor(trainProcessed_class$claseTrain, 
+                                    labels = c("BajoRiesgo", "AltoRiesgo"))
+```
+
+### MODELO 1: Random Forest (RF)
+
+```{r 4.1, results='hide', message=FALSE, warning=FALSE}
+# Creamos el objeto con la información de control del modelo, en este caso 5-k CV
+# con 2 repeticiones, con funcion de seleccion "oneSE"
+set.seed(234)
+fitCtrl_rf <- trainControl(method = "repeatedcv",
+                        number = 10, 
+                        repeats = 3,
+                        selectionFunction = "oneSE",
+                        verboseIter = TRUE,
+                        search ="grid",
+                        savePredictions = TRUE,
+                        classProbs = TRUE)
+
+# Especificamos el numero de variables que selecciona en cada split del RF
+tunegrid_rf <- expand.grid(mtry = c(5, 25, 50, 75, 100))
+```
+
+La opción selectionFunction = "oneSE" selecciona el modelo más simple cuyo rendimiento aún está dentro de un desvío estándar del mejor resultado encontrado. 
+
+He elegido esta función de selección por varios motivos. En primer lugar, favorece modelos más simples dentro de un margen de rendimiento similar, lo que ayuda a evitar el sobreajuste y a mejorar la capacidad de generalización. Además, un mtry muy alto puede hacer que el modelo sea más costoso computacionalmente y oneSE selecciona el valor más pequeño de mtry que aún da un buen rendimiento, reduciendo así el tiempo de entrenamiento y la carga computacional
+
+```{r 5, eval=FALSE}
+# Entrenamos el modelo Random Forest
+set.seed(234)
+rf_model <- train(claseTrain ~ ., 
+                  data = trainProcessed_class,
+                  method = "rf",
+                  trControl = fitCtrl_rf,
+                  verbose = FALSE,
+                  metric = "Accuracy",
+                  tuneGrid = tunegrid_rf,
+                  returnData = TRUE)
+```
+```{r 6, eval=FALSE}
+# Guardamos el modelo Random Forest para evitar reentrenarlo en el futuro
+saveRDS(rf_model, "processed_data/rf_model.rds")
+```
+```{r 6.1, results='hide', message=FALSE, warning=FALSE}
+# Cargar el modelo Random Forest
+rf_model <- readRDS("./processed_data/rf_model.rds")
+```
+```{r 6.2}
+# Vemos el método utilizado para entrenar el modelo
+rf_model$method
+
+# Vemos el tipo de modelo
+rf_model$modelType
+
+# Vemos la métrica utilizada para evaluar el rendimiento del modelo 
+rf_model$metric
+
+# Vemos un data frame con los resultados del entrenamiento 
+# para diferentes combinaciones de hiperparámetros
+rf_model$results
+
+# Vemos los hiperparámetros óptimos encontrados durante la validación cruzada
+rf_model$bestTune
+
+# Vemos la llamada original utilizada para ajustar el modelo
+rf_model$call
+
+# Vemos cualquier argumento adicional pasado durante el ajuste del modelo
+rf_model$dots
+```
+```{r 6.2.1}
+# Vemos un resumen general del modelo
+summary(rf_model)
+```
+
+El modeo de Random Forest fue entrenado con validación cruzada repetida (10-fold CV con 3 repeticiones) y evaluado utilizando la métrica de precisión (Accuracy). Se probaron diferentes valores del hiperparámetro mtry, que indica cuántas variables se consideran en cada split del árbol.
+
+El mejor mtry es 50 ya que optimiza la métrica de precisión (0.8513) y tiene un buen equilibrio en Kappa (0.6684). Para valores de mtry menores (5, 25), la precisión es menor, lo que sugiere que el modelo no explora suficiente información en cada split. Para valores mayores (75, 100), la precisión no mejora significativamente y comienza a estabilizarse, lo que puede indicar un punto de saturación.
+
+Kappa mide la concordancia entre predicciones y clases reales, considerando el azar. El valor más alto (0.6827) se da en mtry = 75, pero la diferencia con mtry = 50 es mínima.
+
+AccuracySD y KappaSD indican la desviación estándar de la precisión y Kappa en la validación cruzada. Valores más bajos significan mayor estabilidad. mtry = 100 tiene la menor variabilidad, pero su precisión no es la mejor.
+
+```{r 6.3}
+# Calculamos la importancia de las variables en el modelo Random Forest
+vars_rf <- varImp(rf_model)
+
+# Extraemos la importancia de las variables en formato de dataframe
+varsImp_rf <- vars_rf$importance
+
+# Creamos un nuevo dataframe con dos columnas ("Imp" y "Genes")
+imp_rf <- data.frame(Imp = varsImp_rf$Overall, Genes = rownames(varsImp_rf))
+
+# Ordena las variables en orden descendente de importancia
+imp_rf <- imp_rf[order(imp_rf$Imp, decreasing = TRUE), ]
+
+# Generamos un gráfico de puntos para visualizar la importancia de las variables
+dotPlot(vars_rf)
+```
+
+Este gráfico representa la importancia de las variables en el modelo Random Forest entrenado para predecir el riesgo en cáncer de mama luminal (ER+). Cada punto representa un gen, y su posición en el eje X indica su importancia relativa en la clasificación del modelo.
+
+KIF13B, GMPS y CCNE1 aparecen como los más relevantes para la predicción del riesgo. Estos genes pueden estar altamente correlacionados con características clave del cáncer de mama luminal. 
+
+La importancia de las variables no está uniformemente distribuida ya que hay unos pocos genes con alta importancia y muchos con valores más bajos. Esto sugiere que un subconjunto específico de genes domina la predicción del riesgo.
+
+Se podrían investigar más a fondo los genes con alta importancia para evaluar su papel en el cáncer luminal. Se podría probar un modelo con solo los genes más importantes para ver si se logra una precisión similar con un menor número de variables. También se podría comparar estos resultados con estudios previos o datos clínicos para confirmar su relevancia en cáncer de mama ER+.
+
+```{r 6.4}
+# Generamos un gráfico que muestra cómo varía la precisión en función de los 
+# hiperparámetros ajustados.
+plot(rf_model)
+```
+
+Este gráfico representa cómo varía la precisión del modelo en función del número de predictores seleccionados aleatoriamente por cada división del árbol en el Random Forest (mtry).
+
+Inicialmente, la precisión aumenta a medida que se incrementa el número de predictores. Alrededor de mtry = 75, la precisión alcanza su valor máximo. Para mtry = 100, se observa una ligera caída en la precisión, lo que indica que un número excesivo de predictores puede afectar negativamente el rendimiento.
+
+Si el número de predictores es muy bajo, el modelo es menos flexible y puede perder información relevante y si el número de predictores es demasiado alto, el modelo puede volverse menos eficiente y generar ruido innecesario, afectando la precisión.
+
+Aunque el mtry óptimo en términos de precisión máxima parece ser 75, hemos elegido mtry = 50 porque aplicamos la estrategia oneSE en la selección de hiperparámetros.
+
+```{r 6.5.1, results='hide', message=FALSE, warning=FALSE, fig.show="hide"}
+# Evaluamos el rendimiento del modelo 
+# Esta función genera métricas como ROC, precisión y sensibilidad del modelo
+eval_rf <- evalm(rf_model)
+```
+```{r 6.5.2}
+# Vemos la curva ROC que refleja la capacidad del modelo para distinguir entre 
+# clases
+eval_rf$roc
+``` 
+
+La curva ROC evalúa el rendimiento del modelo Random Forest en la clasificación del riesgo de cáncer de mama luminal.
+
+La curva se eleva rápidamente hacia la esquina superior izquierda, lo que indica un buen rendimiento del modelo.
+Cuanto más se aleja de la diagonal (línea gris), mejor es la capacidad del modelo para diferenciar entre las clases.
+
+El AUC-ROC es 0.93, lo que sugiere un modelo altamente preciso con una alta capacidad para distinguir entre las clases de Bajo Riesgo y Alto Riesgo.
+
+```{r 6.6}
+# Realizamos predicciones de la clase más probable en el conjunto de validación
+rf_classpreds <- predict(rf_model, newdata = valProcessed_class, type = "raw")
+
+# Vemos las primeras filas de las predicciones de clase
+head(rf_classpreds)
+
+# Guardamos las predicciones de clase
+# saveRDS(rf_classpreds, "rf_classpreds.rds")
+```
+```{r 6.7}
+# Cambiamos los niveles de la variable de referencia para que concuerden con 
+# con los niveles de la variable predicha
+levels(claseVal) <- c("BajoRiesgo", "AltoRiesgo")
+
+# Generamos una matriz de confusión comparando las predicciones del modelo con 
+# los valores reales
+rf_confusionMatrix <- confusionMatrix(data = rf_classpreds,
+                                      reference = claseVal,
+                                      positive = "AltoRiesgo",
+                                      mode = "everything")
+
+# Imprimimos la matriz de confusión
+print(rf_confusionMatrix)
+
+# Guardamos la matriz de confusión
+# saveRDS(rf_confusionMatrix, "rf_confusionMatrix.rds")
+```
+
+Las métricas de rendimiento:
+
+- El modelo tiene una precisión del 84.14%, con un intervalo de confianza del 95%: (0.7873, 0.8864) y un P-valor 1.829×10−12, lo que indica que la precisión es significativamente mejor que el azar y un buen desempeño general.
+
+- El valor de Kappa (0.6423) indica un acuerdo sustancial entre las predicciones del modelo y los valores reales.
+
+- El modelo detecta el 94.41% de los casos de Alto Riesgo
+
+- El modelo clasifica correctamente solo el 66.67% de los casos de Bajo Riesgo, lo que indica que hay falsos positivos y que podría generar preocupaciones si el modelo se usa en un contexto clínico.
+
+- El F1-score es 0.8824, lo que indica un buen balance entre precisión y sensibilidad.
+
+- El McNemar’s Test evalúa si hay una diferencia significativa entre los errores de tipo I (falsos positivos) y los errores de tipo II (falsos negativos). Un p-valor bajo (< 0.05) indica que hay una diferencia significativa entre los errores. Aquí, el p-valor de 0.001542 sugiere que los errores no están distribuidos de manera uniforme, lo que puede indicar un sesgo en el modelo.
+
+```{r 6.8}
+# Convertir la matriz de confusión en un data frame para ggplot2
+cm_table <- as.data.frame(rf_confusionMatrix$table)
+colnames(cm_table) <- c("Predicción", "Referencia", "Frecuencia")
+
+# Crear el gráfico con ggplot2
+ggplot(cm_table, aes(x = Referencia, y = Predicción, fill = Frecuencia)) +
+  geom_tile(color = "white") + 
+  scale_fill_gradient(low = "white", high = "#69b3a2") + 
+  geom_text(aes(label = Frecuencia), size = 6) + 
+  labs(title = "Matriz de Confusión - Random Forest",
+       x = "Valores Reales",
+       y = "Valores Predichos") +
+  theme_minimal()
+```
+
+La matriz de confusión evalúa el desempeño del modelo en la clasificación del riesgo de cáncer de mama luminal (Bajo Riesgo vs. Alto Riesgo). Se pueden extraer las siguientes métricas clave:
+
+- Verdaderos Positivos = 135
+
+- Falsos Negativos = 8. Error preocupante, ya que podría significar no detectar pacientes en riesgo.
+
+- Falsos Positivos = 28. Error menos grave, pero podría generar tratamientos innecesarios.
+
+- Verdaderos Negativos = 56.
+
+Para mejorar el modelo podemos:
+
+- Optimizar hiperparámetros. Hemos probado distintos valores de mtry (Número de árboles en el bosque), pero podríamos probar más combinaciones y ajustar otros parámetros como maxnodes (número máximo de nodos por árbol) o nodesize (tamaño mínimo de nodos terminales). 
+
+- Ajustar el umbral de clasificación. Por defecto, Random Forest predice la clase con la probabilidad más alta (>50%). Si el quisieramos detectar mejor "Alto Riesgo", podríamos reducir el umbral y esto capturaría más casos positivos.
+
+- Aplicar balanceo. Aunque el desbalance no es extremo, podríamos probar técnicas (ajuste de pesos o SMOTE) para darle más peso a "Bajo Riesgo" sin perder sensibilidad en "Alto Riesgo". 
+
+- Usar solo las variables más importantes para reducir ruido. Random Forest considera todas las variables en cada árbol, pero podríamos probar a usar solo las más relevantes para reducir ruido (varImp).
+
+- Comparar con otros modelos como GBM o SVM como vamos a hacer a continuación.
+
+### MODELO 2: Gradient Boosting Machine (GBM)
+
+```{r 7, results='hide', message=FALSE, warning=FALSE}
+# Configuramos el control del modelo Gradient Boosting Machine con validación cruzada 10-k 
+# y con función de selección "tolerance"
+set.seed(234)
+fitCtrl_gbm <- trainControl(method = "cv",
+                            number = 10, 
+                            selectionFunction = "tolerance",
+                            verboseIter = TRUE,
+                            search ="grid",
+                            savePredictions = TRUE,
+                            classProbs = TRUE)
+
+# Especificamos los valores para el tuning de GBM
+tunegrid_gbm <- expand.grid(interaction.depth = c(1, 3, 5), 
+                            n.trees = c(50, 100, 200), 
+                            shrinkage = c(0.01, 0.1), 
+                            n.minobsinnode = 10)
+```
+
+La opción selectionFunction = "tolerance" selecciona el hiperparámetro más simple dentro de un umbral de rendimiento en relación con el mejor modelo, es decir, permite cierta flexibilidad al elegir el hiperparámetro en lugar de seleccionar siempre el que da la máxima precisión.
+
+He decidido probar esta función de selección en este caso por varios motivos. Lo primero es que GBM tiende a sobreajustar si se entrena con demasiados árboles o una tasa de aprendizaje muy baja. Con tolerance, se elige un modelo con rendimiento cercano al mejor, pero con menos riesgo de sobreajuste. Además, GBM puede ser costoso computacionalmente, especialmente si entrenamos con muchas iteraciones. Tolerance puede seleccionar un modelo con menos iteraciones que aún logra un buen rendimiento.
+
+```{r 8, eval=FALSE}
+# Entrenamos el modelo Gradient Boosting Machine (GBM)
+set.seed(234)
+gbm_model <- train(claseTrain ~ ., 
+                   data = trainProcessed_class, 
+                   method = "gbm",
+                   trControl = fitCtrl_gbm,
+                   tuneGrid = tunegrid_gbm,
+                   metric = "Accuracy", 
+                   verbose = FALSE)
+```
+```{r 9, eval=FALSE}
+# Guardamos el modelo GBM para uso posterior
+saveRDS(gbm_model, "processed_data/gbm_model.rds")
+```
+```{r 9.1, results='hide', message=FALSE, warning=FALSE}
+# Cargar el modelo Gradient Boosting Machine
+gbm_model <- readRDS("./processed_data/gbm_model.rds")
+```
+```{r 9.2}
+# Vemos el método utilizado para entrenar el modelo
+gbm_model$method
+
+# Vemos el tipo de modelo
+gbm_model$modelType
+
+# Vemos la métrica utilizada para evaluar el rendimiento del modelo 
+gbm_model$metric
+
+# Vemos un data frame con los resultados del entrenamiento 
+# para diferentes combinaciones de hiperparámetros
+gbm_model$results
+
+# Vemos los hiperparámetros óptimos encontrados durante la validación cruzada
+gbm_model$bestTune
+
+# Vemos la llamada original utilizada para ajustar el modelo
+gbm_model$call
+
+# Vemos cualquier argumento adicional pasado durante el ajuste del modelo
+gbm_model$dots
+```
+```{r 9.2.1, results='hide', message=FALSE, warning=FALSE, fig.show='hide'}
+# Vemos un resumen general del modelo
+summary(gbm_model)
+```
+
+El modelo de Gradient Boosting Machine fue entrenado con validación cruzada (10-fold CV) y evaluado utilizando la métrica de precisión. Se probaron diferentes combinaciones de hiperparámetros, incluyendo la profundidad máxima de interacción, el número de árboles, la tasa de aprendizaje y el número mínimo de observaciones en cada nodo terminal. 
+
+El mejor conjunto de hiperparámetros según la métrica de precisión es: n.trees = 50, interaction.depth = 1, shrinkage = 0.1 y n.minobsinnode = 10. Estos hiperparámetros consiguieron una precisión  de 0.8683 y un Kappa de 0.7131, lo que indica una alta concordancia entre las predicciones y las clases reales, ajustada por el azar.
+
+La tasa de aprendizaje (shrinkage) de 0.1 resultó en un mejor desempeño en comparación con 0.01, lo que sugiere que una mayor tasa de actualización mejora la convergencia en este caso.
+
+La profundidad de interacción (interaction.depth) de 1 obtuvo los mejores resultados, lo que indica que un modelo más simple, con interacciones limitadas, generaliza mejor en este conjunto de datos.
+
+En cuanto al número de árboles (n.trees), aunque se probaron hasta 200 árboles, el modelo con 50 árboles alcanzó el mejor equilibrio entre rendimiento y complejidad.
+
+La desviación estándar de la precisión y Kappa es relativamente baja para los hiperparámetros óptimos, lo que indica que el modelo es estable en la validación cruzada.
+
+En resumen, el modelo óptimo es un GBM simple y eficiente con pocos árboles y baja profundidad de interacción.
+
+```{r 9.3}
+# Calculamos la importancia de las variables en el modelo Gradient Boosting Machine
+vars_gbm <- varImp(gbm_model)
+
+# Extraemos la importancia de las variables en formato de dataframe
+varsImp_gbm <- vars_gbm$importance
+
+# Creamos un nuevo dataframe con dos columnas ("Imp" y "Genes")
+imp_gbm <- data.frame(Imp = varsImp_gbm$Overall, Genes = rownames(varsImp_gbm))
+
+# Ordena las variables en orden descendente de importancia
+imp_gbm <- imp_gbm[order(imp_gbm$Imp, decreasing = TRUE), ]
+
+# Generamos un gráfico de puntos para visualizar la importancia de las variables
+dotPlot(vars_gbm)
+```
+
+Este gráfico representa la importancia de las variables en el modelo Gradient Boosting Machine.
+
+CCNE1 es el gen con mayor importancia en el modelo, lo que sugiere que tiene una influencia significativa en la predicción. Este gen está implicado en el control del ciclo celular, un proceso crítico en el desarrollo de cáncer. FANCA y CDC6 también destacan, lo que indica que estos genes podrían estar relacionados con las características clave del cáncer de mama luminal. UBE2V2, CDC25B y DONSON aparecen como otros genes relevantes, aunque con una importancia algo menor. Estos genes están involucrados en procesos como la reparación del ADN y la proliferación celular, lo cual puede ser crucial en el contexto esta enfermedad.
+
+La importancia de las variables no está uniformemente distribuida. Un pequeño grupo de genes (CCNE1, FANCA, CDC6) domina el modelo con valores altos de importancia y la mayoría de los genes tienen importancias menores, lo que sugiere que solo un subconjunto específico de genes es particularmente informativo para la predicción.
+
+Al igual que antes, se podrían investigar más a fondo los genes con alta importancia para evaluar su papel en el cáncer luminal. Se podría probar un modelo con solo los genes más importantes para ver si se logra una precisión similar con un menor número de variables. Y también se podría comparar estos resultados con estudios previos o datos clínicos para confirmar su relevancia en cáncer de mama ER+.
+
+```{r 9.4}
+# Generamos un gráfico que muestra cómo varía la precisión en función de los 
+# hiperparámetros ajustados.
+plot(gbm_model)
+```
+
+El gráfico muestra cómo varía la precisión del modelo Gradient Boosting Machine en función de los hiperparámetros ajustados.
+
+Con shrinkage = 0.01, el modelo mejora significativamente su precisión al aumentar el número de iteraciones (n.trees), alcanzando su máximo alrededor de 200 árboles. Con shrinkage = 0.10, el modelo alcanza alta precisión rápidamente con 50 árboles, y aumentar las iteraciones no mejora mucho más el rendimiento.
+
+Profundidades intermedias (3) y mayores (5) tienden a ofrecer mejor precisión que profundidad baja (1),  cuando el shrinkage = 0.01. Para shrinkage = 0.10, el impacto de la profundidad es mínimo, ya que todas las profundidades alcanzan una precisión similar.
+
+La mejor precisión se alcanza con shrinkage = 0.10, n.trees = 50, y Max Tree Depth = 1 o 5.
+
+Si se prioriza la velocidad de entrenamiento, shrinkage = 0.10 con 50 árboles es suficiente, pero si se busca mayor precisión, se podría explorar más iteraciones con shrinkage = 0.01 y profundidades más altas.
+
+```{r 9.5.1, results='hide', message=FALSE, warning=FALSE, fig.show="hide"}
+# Evaluamos el rendimiento del modelo 
+# Esta función genera métricas como ROC, precisión y sensibilidad del modelo
+eval_gbm <- evalm(gbm_model)
+```
+```{r 9.5.2}
+# Vemos la curva ROC que refleja la capacidad del modelo para distinguir entre 
+# clases
+eval_gbm$roc
+```
+
+La curva ROC evalúa el rendimiento del modelo Gradient Boosting Machine en la clasificación del riesgo de cáncer de mama luminal.
+
+La curva se eleva rápidamente hacia la esquina superior izquierda, lo que indica un buen rendimiento del modelo.
+
+El AUC-ROC es 0.94, lo que sugiere un modelo altamente preciso con una alta capacidad para distinguir entre las clases de Bajo Riesgo y Alto Riesgo.
+
+```{r 9.6}
+# Realizamos predicciones de la clase más probable en el conjunto de validación
+gbm_classpreds <- predict(gbm_model, newdata = valProcessed_class, type = "raw")
+
+# Vemos las primeras filas de las predicciones de clase
+head(gbm_classpreds)
+
+# Guardamos las predicciones de clase
+# saveRDS(gbm_classpreds, "gbm_classpreds.rds")
+```
+```{r 9.7}
+# Generamos una matriz de confusión comparando las predicciones del modelo con 
+# los valores reales
+gbm_confusionMatrix <- confusionMatrix(data = gbm_classpreds,
+                                      reference = claseVal,
+                                      positive = "AltoRiesgo",
+                                      mode = "everything")
+
+# Imprimimos la matriz de confusión
+print(gbm_confusionMatrix)
+
+# Guardamos la matriz de confusión
+# saveRDS(gbm_confusionMatrix, "gbm_confusionMatrix.rds")
+```
+
+Las métricas de rendimiento:
+
+- El modelo tiene una precisión del 87.22%, con un intervalo de confianza del 95%: (0.8217, 0.9127) y un P-valor 2.701e-16, lo que indica que la precisión es significativamente mejor que el azar y un buen desempeño general.
+
+- El valor de Kappa (0.7184) indica un fuerte concordancia entre las predicciones del modelo y los valores reales.
+
+- El modelo detecta el 93.7% de los casos de Alto Riesgo
+
+- El modelo identifica correctamente el 76.2% de los casos de Bajo Riesgo, pero el 23.8% de estos casos se clasifica erróneamente como Alto Riesgo.
+
+- El F1-score es 0.9024, lo que indica un buen balance entre precisión y sensibilidad.
+
+- El McNemar’s Test evalúa si hay una diferencia significativa entre los errores de tipo I (falsos positivos) y los errores de tipo II (falsos negativos). P > 0.05 sugiere que no hay una diferencia significativa en los errores entre ambas clases. El P-valor de McNemar es 0.06332, es decir, el modelo no favorece una clase más que la otra.
+
+```{r 9.8}
+# Convertir la matriz de confusión en un data frame para ggplot2
+cm_table <- as.data.frame(gbm_confusionMatrix$table)
+colnames(cm_table) <- c("Predicción", "Referencia", "Frecuencia")
+
+# Crear el gráfico con ggplot2
+ggplot(cm_table, aes(x = Referencia, y = Predicción, fill = Frecuencia)) +
+  geom_tile(color = "white") + 
+  scale_fill_gradient(low = "white", high = "#FDB863") + 
+  geom_text(aes(label = Frecuencia), size = 6) + 
+  labs(title = "Matriz de Confusión - Random Forest",
+       x = "Valores Reales",
+       y = "Valores Predichos") +
+  theme_minimal()
+```
+
+La matriz de confusión evalúa el desempeño del modelo en la clasificación del riesgo de cáncer de mama luminal (Bajo Riesgo vs. Alto Riesgo). Se pueden extraer las siguientes métricas clave:
+
+- Verdaderos Positivos = 134
+
+- Falsos Negativos = 9 
+
+- Falsos Positivos = 20. 
+
+- Verdaderos Negativos = 64.
+
+Para mejorar el modelo podemos:
+
+- Optimizar hiperparámetros. Hemos probado distintos valores de n.trees, interaction.depth y shrinkage, pero podríamos explorar más combinaciones. El mejor modelo se encontró con 50 árboles, pero quizás 75 o 150 puedan mejorar el rendimiento sin sobreajustar. También podríamos ajustar n.minobsinnode ya que solo se ha probado 10, pero valores como 5 o 20 podrían afectar la estabilidad del modelo. En lugar de una búsqueda en cuadrícula, podríamos usar búsqueda aleatoria u optimización bayesiana para explorar de manera más eficiente el espacio de hiperparámetros sin probar combinaciones innecesarias.
+
+- Ajustar el umbral de clasificación. 
+
+- Aplicar balanceo.
+
+- Usar solo las variables más importantes para reducir ruido. 
+
+- Comparar con otros modelos como RF que ya hemos hecho o SVM que vamos a hacer a continuación.
+
+### MODELO 3: Linear Model (LM)
+
+```{r 10, results='hide', message=FALSE, warning=FALSE}
+# Creamos el objeto de control del modelo para regresión con validación cruzada 3-k 
+# y con función de selección "best"
+set.seed(234)
+fitCtrl_reg <- trainControl(method = "repeatedcv",
+                            number = 10, 
+                            repeats = 3,
+                            selectionFunction = "best",
+                            verboseIter = TRUE,
+                            savePredictions = TRUE)
+```
+
+La opción selectionFunction = "best" selecciona el modelo con el mejor valor de RMSE. 
+
+```{r 11, eval=FALSE}
+# Entrenamos el modelo de Regresión Lineal (LM)
+set.seed(234)
+
+# Transformamos las variables usando PCA dentro de `train()`
+lm_model <- train(scoreTrain ~ ., 
+                  data = trainProcessed_reg, 
+                  method = "lm",
+                  trControl = fitCtrl_reg,
+                  metric = "RMSE",
+                  preProcess = "pca") # Aplicamos PCA 
+```
+
+PCA ayuda a reducir la dimensionalidad y mitigar la multicolinealidad.
+
+```{r 12, eval=FALSE}
+# Guardamos el modelo  de regresión lineal
+saveRDS(lm_model, "processed_data/lm_model.rds")
+```
+```{r 12.1, results='hide', message=FALSE, warning=FALSE}
+# Cargamos el modelo Linear Model
+lm_model <- readRDS("./processed_data/lm_model.rds")
+```
+```{r 12.2}
+# Vemos el método utilizado para entrenar el modelo
+lm_model$method
+
+# Vemos el tipo de modelo
+lm_model$modelType
+
+# Vemos la métrica utilizada para evaluar el rendimiento del modelo 
+lm_model$metric
+
+# Vemos un data frame con los resultados del entrenamiento 
+lm_model$results
+
+# Vemos la llamada original utilizada para ajustar el modelo
+lm_model$call
+```
+```{r 12.2.1, results='hide', message=FALSE, warning=FALSE}
+# Vemos un resumen general del modelo
+summary(lm_model)
+```
+
+El modelo de Regresión Lineal con PCA fue entrenado con validación cruzada repetida (10-fold CV con 3 repeticiones) y evaluado utilizando la métrica de la Raíz del Error Cuadrático Medio (RMSE), una métrica que mide el error promedio de las predicciones en la que valores más bajos indican un mejor ajuste. En este caso 0.05836559	es bueno.
+
+Las variables predictoras han sido transformadas utilizando PCA, esto quiere decir que el modelo no utiliza las variables originales directamente, sino las componentes principales (PC), que son combinaciones lineales de las variables originales.
+
+Los signos de los coeficientes indican la dirección del efecto. Si es positivo un aumento en este componente incrementa la predicción y si es negativo un aumento en este componente disminuye la predicción. Aquellos coeficientes con p < 0.05 se consideran estadísticamente significativos.
+
+
+```{r 12.3}
+# Calculamos la importancia de las variables en el modelo Gradient Boosting Machine
+vars_lm <- varImp(lm_model)
+
+# Extraemos la importancia de las variables en formato de dataframe
+varsImp_lm <- vars_lm$importance
+
+# Creamos un nuevo dataframe con dos columnas ("Imp" y "Genes")
+imp_lm <- data.frame(Imp = varsImp_lm$Overall, Genes = rownames(varsImp_lm))
+
+# Ordena las variables en orden descendente de importancia
+imp_lm <- imp_lm[order(imp_lm$Imp, decreasing = TRUE), ]
+
+# Generamos un gráfico de puntos para visualizar la importancia de las variables
+dotPlot(vars_lm)
+```
+
+Este gráfico representa la importancia de las componentes principales en el modelo de Regresión Lineal.
+
+En este caso, como las variables originales están agrupadas en componentes principales no podemos interpretar cuáles son las variables más relevantes.
+
+Lo que si podemos observar es que la componente PC3 es la más relevante con diferencia, seguida de la PC4. También, como en los casos anteriores, podemos ver que la importancia de las componentes no está uniformemente distribuida. Una componente principamente domina el modelo con valores altos de importancia y la mayoría de las componentes tienen importancias menores. 
+
+```{r 12.4}
+# Realizamos las predicciones de probabilidades en el conjunto de validación
+lm_probpreds <- predict(lm_model, newdata = valProcessed)
+
+# Vemos las primeras filas de las predicciones de probabilidades
+head(lm_probpreds)
+
+# Guardamos las predicciones de probabilidades
+# saveRDS(lm_probpreds, "lm_probpreds.rds")
+```
+```{r 12.5}
+# Calculamos RMSE, R² y MAE usando postResample
+lm_metrics <- postResample(pred = lm_probpreds, obs = scoreVal)
+
+# Mostramos los resultados
+print(lm_metrics)
+``` 
+
+Los errores (RMSE y MAE) son bajos, lo que indica que las predicciones están cerca de los valores reales.
+
+Un R² de 0.875 significa que el modelo explica el 87.5% de la variabilidad en los datos.
+
+Para mejorar el modelo podríamos agregar más variables relevantes o probar con modelos no lineales.
+
+```{r 12.6}
+# Creamos un dataframe con las predicciones y los valores reales
+lm_results <- data.frame(Real = scoreVal, Predicho = lm_probpreds)
+
+# Generamos un gráfico de dispersión con ggplot2
+ggplot(lm_results, aes(x = Real, y = Predicho)) +
+  geom_point(color = "#69b3a2", alpha = 0.7) +
+  geom_smooth(method = "lm", col = "red") +
+  labs(title = "Regresión Lineal: Valores Reales vs Predichos",
+       x = "MP Score Real",
+       y = "MP Score Predicho") +
+  theme_minimal()
+```
+
+Este gráfico representa la relación entre los valores reales (MP Score Real) y los valores predichos (MP Score Predicho) del modelo de regresión lineal. 
+
+La línea roja representa la regresión lineal ajustada sobre las predicciones. Los puntos se alinean bastante cerca a la línea roja, lo que sugiere que el modelo hace buenas predicciones. La pendiente cercana a 1 indica que hay una fuerte correlación positiva entre los valores reales y predichos. Aunque la mayoría de los puntos están cerca de la línea, lo que indica que los errores de predicción son pequeños, se observan algunos puntos alejados de la línea (outliers), lo que sugiere que en ciertas situaciones el modelo tiene más dificultad para predecir con precisión.
+
+Este gráfico confirma que el modelo de regresión lineal con PCA tiene un buen desempeño en la predicción de MP Score. Sin embargo, la presencia de algunos outliers sugiere que podría mejorar con ajustes adicionales, como la incorporación de más variables o el uso de modelos más complejos (por ejemplo, regresión no lineal o modelos de aprendizaje automático más avanzados).
+
+### MODELO 4: Support Vector Machine (SVM)
+
+```{r 13, results='hide', message=FALSE, warning=FALSE}
+# Configuramos el control del modelo Support Vector Machine (SVM)
+set.seed(234)
+fitCtrl_svm <- trainControl(method = "cv",  
+                            number = 10,  
+                            classProbs = TRUE,  
+                            savePredictions = TRUE,
+                            selectionFunction = "best",
+                            search = "grid",
+                            verboseIter = TRUE) 
+
+# Especificamos los valores de C para el tuning de SVM
+# tunegrid_svm <- expand.grid(C = c(0.01, 0.1, 1, 10, 100))
+tunegrid_svm <- expand.grid(C = c(0.01, 0.1, 1, 5, 10, 15, 100))
+```
+```{r 14, eval=FALSE}
+# Entrenamos el modelo SVM con núcleo lineal
+set.seed(234)
+svm_model <- train(claseTrain ~ ., 
+                   data = trainProcessed_class, 
+                   method = "svmLinear",  
+                   trControl = fitCtrl_svm,
+                   metric = "Accuracy",  
+                   tuneGrid = tunegrid_svm)  
+```
+```{r 15, eval=FALSE}
+# Guardamos el modelo SVM
+saveRDS(svm_model, "processed_data/svm_model.rds")
+```
+```{r 15.1, results='hide', message=FALSE, warning=FALSE}
+# Cargamos el modelo SVM
+svm_model <- readRDS("./processed_data/svm_model.rds")
+```
+```{r 15.2}
+# Vemos el método utilizado para entrenar el modelo
+svm_model$method
+
+# Vemos el tipo de modelo
+svm_model$modelType
+
+# Vemos la métrica utilizada para evaluar el rendimiento del modelo 
+svm_model$metric
+
+# Vemos un data frame con los resultados del entrenamiento 
+# para diferentes combinaciones de hiperparámetros
+svm_model$results
+
+# Vemos los hiperparámetros óptimos encontrados durante la validación cruzada
+svm_model$bestTune
+
+# Vemos la llamada original utilizada para ajustar el modelo
+svm_model$call
+
+# Vemos un resumen general del modelo
+summary(svm_model)
+```
+
+El modeo de SVM lineal fue entrenado con validación cruzada (10-fold CV) y evaluado utilizando la métrica de precisión. Se probaron diferentes valores del hiperparámetro C, que controla la penalización de los errores en el modelo SVM. Valores pequeños de C dan un mayor margen, es decir, más tolerancia a errores, y valores grandes de C dan un menor margen, es decir, menos tolerancia a errores y más rigidez en la clasificación. El modelo encuentra un hiperplano lineal para separar las clases en los datos. 
+
+El modelo seleccionó C = 1 como el valor óptimo porque obtuvo la mejor precisión (Accuracy = 0.8701056). Aunque C = 0.1 tuvo un resultado similar (0.8700693), C = 1 mostró un ligero mejor rendimiento en general.
+
+La mejor precisión alcanzada es 87.01% con C = 1, lo que indica un buen desempeño en la clasificación. Por otro lado, Kappa Se mantiene estable en torno a 0.71 - 0.72, lo que indica un buen nivel de concordancia entre predicciones y valores reales. Por último, los valores de AccuracySD y KappaSD son bastante similares, lo que sugiere que el modelo es estable.
+
+```{r 15.3}
+# Generamos un gráfico que muestra cómo varía la precisión en función de los 
+# hiperparámetros ajustados.
+plot(svm_model)
+```
+
+Este gráfico muestra cómo varía la precisión  del modelo SVM en función del hiperparámetro C (Cost) durante la validación cruzada.
+
+Para valores bajos de C (0.01 a 1) la precisión es alta (~87%) y alcanza su mejor punto en C = 1, lo cual concuerda con el bestTune que nos dio el modelo. Esto sugiere que un modelo con un margen amplio y cierta tolerancia a errores funciona bien.
+
+Para valores intermedios de C (5 a 15) la precisión disminuye ligeramente (~86.5%), lo que indica que el modelo podría estar sobreajustando a algunos datos de entrenamiento sin mejorar la generalización.
+
+Para valores altos de C (≥ 20) se observa un mínimo en Accuracy (~86.4%) cuando C está alrededor de 20. A medida que C sigue aumentando (hasta 100), la precisión vuelve a subir lentamente, pero sin superar el mejor valor alcanzado con C = 1. Esto indica que con valores muy grandes de C, el modelo se vuelve demasiado rígido y no generaliza bien.
+
+Para mejorar aún más el modelo, podríamos probar un SVM con un kernel no lineal (svmRadial). 
+
+```{r 15.4.1, results='hide', message=FALSE, warning=FALSE, fig.show="hide"}
+# Evaluamos el rendimiento del modelo 
+# Esta función genera métricas como ROC, precisión y sensibilidad del modelo
+eval_svm <- evalm(svm_model)
+```
+```{r 15.4.2}
+# Vemos la curva ROC que refleja la capacidad del modelo para distinguir entre 
+# clases
+eval_svm$roc
+``` 
+
+La curva ROC evalúa el rendimiento del modelo Support Vector Machine en la clasificación del riesgo de cáncer de mama luminal.
+
+La curva se eleva rápidamente hacia la esquina superior izquierda, lo que indica un buen rendimiento del modelo.
+
+El AUC-ROC es 0.94, lo que sugiere un modelo altamente preciso con una alta capacidad para distinguir entre las clases de Bajo Riesgo y Alto Riesgo.
+
+```{r 15.5}
+# Realizamos predicciones de la clase más probable en el conjunto de validación
+svm_classpreds <- predict(svm_model, newdata = valProcessed_class, type = "raw")
+
+# Vemos las primeras filas de las predicciones de clase
+head(svm_classpreds)
+
+# Guardamos las predicciones de clase
+# saveRDS(svm_classpreds, "svm_classpreds.rds")
+```
+```{r 15.6}
+# Generamos una matriz de confusión comparando las predicciones del modelo con 
+# los valores reales
+svm_confusionMatrix <- confusionMatrix(data = svm_classpreds,
+                                      reference = claseVal,
+                                      positive = "AltoRiesgo",
+                                      mode = "everything")
+
+# Imprimimos la matriz de confusión
+print(svm_confusionMatrix)
+
+# Guardamos la matriz de confusión
+# saveRDS(svm_confusionMatrix, "svm_confusionMatrix.rds")
+```
+
+Las métricas de rendimiento:
+
+- El modelo tiene una precisión del 88.55%, con un intervalo de confianza del 95%: (0.8367, 0.9238) y un P-valor <2e-16, lo que indica que la precisión es significativamente mejor que el azar y un buen desempeño general.
+
+- El valor de Kappa (0.7519) indica un fuerte concordancia entre las predicciones del modelo y los valores reales.
+
+- El modelo detecta el 92.31% de los casos de Alto Riesgo.
+
+- El modelo identifica correctamente el 82.14% de los casos de Bajo Riesgo.
+
+- El F1-score es 0.9103, lo que indica un buen balance entre precisión y sensibilidad.
+
+- El P-valor de McNemar es 0.5563, es decir, el modelo no favorece una clase más que la otra.
+
+```{r 15.7}
+# Convertir la matriz de confusión en un data frame para ggplot2
+cm_table <- as.data.frame(svm_confusionMatrix$table)
+colnames(cm_table) <- c("Predicción", "Referencia", "Frecuencia")
+
+# Crear el gráfico con ggplot2
+ggplot(cm_table, aes(x = Referencia, y = Predicción, fill = Frecuencia)) +
+  geom_tile(color = "white") + 
+  scale_fill_gradient(low = "white", high = "#007BFF") + 
+  geom_text(aes(label = Frecuencia), size = 6) + 
+  labs(title = "Matriz de Confusión - Random Forest",
+       x = "Valores Reales",
+       y = "Valores Predichos") +
+  theme_minimal()
+```
+
+La matriz de confusión evalúa el desempeño del modelo en la clasificación del riesgo de cáncer de mama luminal (Bajo Riesgo vs. Alto Riesgo). Se pueden extraer las siguientes métricas clave:
+
+- Verdaderos Positivos = 132.
+
+- Falsos Negativos = 11.
+
+- Falsos Positivos = 15.
+
+- Verdaderos Negativos = 69.
+
+Para mejorar el modelo podemos:
+
+- Optimizar hiperparámetros. Como según la tabla y el gráfico los valores de C = 0.1 y C = 1 han obtenido la mejor precisión (~0.8701) y valores más altos de C (>5) no mejoran el rendimiento y pueden estar sobreajustando el modelo, podríamos en lugar de usar valores muy separados probar valores intermedios alrededor de los mejores valores.
+
+- Ajustar el umbral de clasificación. 
+
+- Aplicar balanceo.
+
+- Usar solo las variables más importantes para reducir ruido. 
+
+- Probar un modelo más complejo como SVM Radial.
+
+### Conclusiones
+
+Se entrenaron y evaluaron cuatro modelos para la clasificación del riesgo de cáncer de mama luminal (ER+):
+
+- Random Forest (RF)
+
+- Gradient Boosting Machine (GBM)
+
+- Support Vector Machine (SVM)
+
+- Regresión Lineal (LM con PCA)
+
+**Comparación de los cuatro modelos**
+
+| Modelo  | Precisión (%) | Kappa  | AUC-ROC | Sensibilidad (Alto Riesgo) | Especificidad (Bajo Riesgo) | F1-score | RMSE  | R²    | MAE  |
+|---------|-------------|--------|---------|--------------------------|--------------------------|---------|------|------|------|
+| **RF**  | 85.13      | 0.6684 | **0.93** | **94.41%** | 66.67% | 0.8824 | -    | -    | -    |
+| **GBM** | 87.22      | 0.7184 | **0.94** | 93.7% | **76.2%** | **0.9024** | -    | -    | -    |
+| **SVM** | **88.55**  | **0.7519** | **0.94** | 92.31% | **82.14%** | **0.9103** | -    | -    | -    |
+| **LM (PCA)** | - | - | - | - | - | - | **0.0584** | **0.875** | **0.0432** |
+
+
+Observaciones:
+
+- El modelo SVM tuvo el mejor rendimiento general, con la mayor precisión (88.55%) y el mejor Kappa (0.7519), indicando un alto acuerdo con los valores reales. También obtuvo la mejor especificidad (82.14%) con una sensibilidad de 92.31%, logrando un mejor balance entre ambas clases. Si el objetivo es maximizar la precisión y el balance entre sensibilidad y especificidad, SVM es la mejor opción.
+
+- El modelo GBM también tuvo un muy buen rendimiento, con una precisión del 87.22% y un Kappa de 0.7184. Su balance entre sensibilidad (93.7%) y especificidad (76.2%) fue mejor que RF. GBM es una buena alternativa a SVM. 
+
+- El modelo RF tuvo el menor rendimiento de los tres modelos con 85.13% de precisión y un Kappa de 0.6684. Además, tuvo una alta sensibilidad (94.41%) pero baja especificidad (66.67%), lo que resultó en más falsos positivos. RF sigue siendo útil, especialmente si se optimiza el umbral de clasificación.
+
+- El modelo de Regresión Lineal no es directamente comparable, ya que se entrenó para predecir el MP Score en lugar de clasificar el riesgo como Alto/Bajo. Sin embargo, mostró un R² de 0.875, lo que sugiere una buena capacidad predictiva.
+
+**Análisis de importancia de variables**
+
+El gen CCNE1 fue identificado como altamente relevante en RF y GBM, lo que sugiere que desempeña un papel clave en la clasificación del riesgo de cáncer de mama luminal. Este gen regula el ciclo celular y está vinculado al desarrollo tumoral, por lo que su importancia biológica es coherente con los resultados.
+
+**Posibles mejoras**
+
+Podríamos probar un modelo SVM con un kernel no lineal (svmRadial). Para GBM y RF podríamos optimizar los hiperparámetros con búsqueda bayesiana en lugar de búsqueda en cuadrícula. Para RF podríamos ajustar el umbral de clasificación en RF para mejorar la detección de Bajo Riesgo. Para todos podríamos reducir la cantidad de variables en base a la importancia de los genes más relevantes. Y por último podríamos evaluar la combinación de modelos para mejorar la precisión.

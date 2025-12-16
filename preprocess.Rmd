@@ -1,0 +1,264 @@
+---
+title: "Análisis e interpretación funcional de datos de RNASeq procedentes de TCGA. Entrenamiento de un predictor sustitutivo de MammaPrint: Parte I"
+author: "Sara Robles López"
+date: "`r format(Sys.Date(), '%d de %B de %Y')`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(genefu)
+library(caret)
+library(limma)
+```
+
+```{r 0, results="hide", message=FALSE, warning=FALSE} 
+# Leemos la matriz de datos de expresión normalizados desde un archivo tsv
+mat <- read.delim("./data/data_norm.tsv", header = TRUE, sep = "\t", fill = TRUE)
+
+# Visualizamos la matriz de datos
+View(mat)
+
+# Leemos la matriz de datos clínicos filtrados desde un archivo tsv
+clinical <- read.delim("./data/clinical_info_TCGA-BRCA_filtered.tsv",
+                     sep = "\t", check.names = T, header = TRUE,
+                     fill = TRUE, stringsAsFactors = F)
+
+# Visualizamos la matriz de datos clinicos
+View(clinical)
+```
+```{r 0.1}
+# Dimensiones de las matrices de datos
+dim(mat)    
+dim(clinical)
+```
+```{r 0.2, results="hide", message=FALSE, warning=FALSE}
+# Resumen de las matrices de datos
+str(mat)      
+str(clinical)
+```
+
+```{r 1}  
+# Contamos cuántas muestras tienen estado positivo para el receptor de estrógeno 
+# (ER) según IHC
+sum(clinical$er_status_by_ihc == "Positive")
+
+```
+```{r 1.1, results="hide", message=FALSE, warning=FALSE}
+# Filtramos la matriz clínica para quedarnos solo con muestras ER positivas
+clinical <- clinical[clinical$er_status_by_ihc == "Positive", ]
+
+
+# Filtramos la matriz de expresión para incluir solo las muestras seleccionadas
+mat <- mat[ ,rownames(clinical)]
+
+# Transponemos la matriz de expresión para que las filas sean muestras y las 
+# columnas genes
+mat <- t(mat)
+```
+```{r 1.2}
+# Dimensiones de las matrices de datos después del filtrado
+dim(clinical)
+dim(mat)
+
+# Comprobamos si hay valores NA en las matrices
+sum(is.na(mat))      
+sum(is.na(clinical))
+
+# Comprobamos si los nombres de las muestras en la matriz de expresión coinciden 
+# con los de la matriz clínica
+all(rownames(mat) == rownames(clinical))
+```
+
+```{r 2, results="hide", message=FALSE, warning=FALSE}  
+# Anotamos los genes con sus correspondientes identificadores Entrez utilizando 
+# org.Hs.eg.db y empleando el paquete de anotacion AnnotationDbi
+entrez <- mapIds(org.Hs.eg.db, 
+                 keys = colnames(mat), 
+                 column = c("ENTREZID"), 
+                 keytype = "SYMBOL")
+
+```
+```{r 2.2}
+# Comprobamos si los nombres de los genes en la matriz coinciden con los nombres 
+# en la anotación
+all(names(entrez) == colnames(mat))
+```
+
+```{r 3, results="hide", message=FALSE, warning=FALSE}  
+# Eliminamos genes sin anotación de la matriz de expresión y de la lista de 
+# identificadores Entrez
+mat <- mat[ , !is.na(entrez)]
+entrez <- entrez[!is.na(entrez)]
+```
+
+```{r 4, results="hide", message=FALSE, warning=FALSE}
+# Creamos una matriz de anotación que contenga Entrez ID y los nombres de los genes
+entrezIds <- cbind("EntrezGene.ID" = entrez, "symbol" = colnames(mat))
+
+# Calculamos el riesgo empleando el predictor MammaPrint con la función gene70()
+risk <- gene70(data = mat, annot = entrezIds, do.mapping = T, verbose = T)
+
+# Obtenemos los datos de riesgo, siendo 1 riesgo alto y 0 riesgo bajo
+clinical$MP_risk <- risk$risk
+
+# Obtenemos el score de riesgo absoluto
+clinical$MP_score <- risk$score
+```
+
+```{r 5}
+# Mostramos una tabla con la cantidad de muestras en cada categoría de riesgo
+table(clinical$MP_risk)
+```
+
+Están más o menos balanceadas las categorías. 
+
+```{r 5.1}
+# Resumen estadístico del puntaje de riesgo
+summary(clinical$MP_score)
+```
+
+```{r 6, results="hide", message=FALSE, warning=FALSE}
+# Crear la carpeta si no existe
+if (!dir.exists("processed_data")) {
+  dir.create("processed_data")
+}
+
+# Guardamos la información clínica con el riesgo calculado en un archivo TSV
+write.table(clinical, "processed_data/clinical_info_TCGA-BRCA_MammaPrintInfo.tsv",
+            col.names = T, row.names = T, sep="\t")
+
+# Guardamos la matriz de expresión procesada en un archivo TSV
+write.table(mat, "processed_data/matriz4ML_MammaPrint.tsv", 
+            col.names = T, row.names = T, sep="\t")
+```
+
+```{r 7, results="hide", message=FALSE, warning=FALSE}  
+### Análisis de la estructura de los datos
+
+# Convertimos la variable de riesgo en factor con niveles "Bajo riesgo" y "Alto riesgo"
+riesgo <- factor(clinical$MP_risk, levels = c(0, 1), 
+                 labels = c("Bajo riesgo", "Alto riesgo"))
+
+# Creamos la matriz de diseño para el modelo estadístico
+design <- model.matrix(~ riesgo)
+
+# Ajustamos un modelo lineal a los datos normalizados para identificar genes diferencialmente expresados
+fit <- lmFit(t(mat), design)
+fit <- eBayes(fit, trend = TRUE)
+
+# Extraemos los 5 genes más diferencialmente expresados según p-value
+top_genes <- rownames(topTable(fit, coef = 2, number = 5, sort.by = "P"))
+
+```
+
+```{r 8} 
+# Boxplot de la expresión de los 5 genes más diferencialmente expresados por nivel de riesgo
+featurePlot(x = mat[ , top_genes], 
+            y = riesgo, 
+            plot = "box",
+            auto.key = list(columns = 2))
+```
+
+Este boxplot muestra la distribución de la expresión de cinco genes (MYBL2, SHCBP1, AURKA, MCM10 y CENPE) en dos grupos de pacientes: bajo riesgo y alto riesgo, según la clasificación de MammaPrint.
+
+En estos genes, la mediana y la media parecen más altas en el grupo de alto riesgo, lo que sugiere que estos genes están más expresados en pacientes de alto riesgo.
+
+MYBL2, AURKA y CENPE son conocidos por su rol en la proliferación celular y mitosis, lo que respalda su mayor expresión en tumores más agresivos. SHCBP1 y MCM10 también están involucrados en la regulación del ciclo celular y replicación del ADN. Estos genes podrían ser biomarcadores relevantes para diferenciar pacientes de alto y bajo riesgo de recurrencia en cáncer de mama. 
+
+```{r 9}  
+# Density plot para visualizar la distribución de expresión de los 5 genes más diferenciados
+featurePlot(x = mat[ , top_genes], 
+            y = riesgo, 
+            plot = "density", 
+            scales = list(x = list(relation = "free"),
+                          y = list(relation = "free")),
+            auto.key = list(columns = 2))
+```
+
+En este gráfico de densidad para todos los genes la curva del grupo de alto riesgo (naranja) está desplazada hacia valores más altos de expresión en comparación con el grupo de bajo riesgo (azul). Esto concuerda con la hipótesis de que estos genes están más expresados en tumores más agresivos.
+
+```{r 10}  
+# Pairplot para ver la relación entre la expresión de los 5 genes más diferencialmente expresados
+featurePlot(x = mat[ , top_genes], 
+            y = riesgo, 
+            plot = "pairs",
+            auto.key = list(columns = 2))
+```
+
+En este scatter plot la mayoría de los pares de genes presentan una relación lineal positiva, lo que indica que cuando la expresión de un gen aumenta, la del otro también lo hace. Esto sugiere que estos genes pueden participar en procesos biológicos relacionados, como la proliferación celular y el ciclo celular.
+
+En general, los puntos del grupo de alto riesgo (naranja) están desplazados hacia valores más altos de expresión en comparación con los del grupo de bajo riesgo (azul). Esto reafirma la idea de que estos genes están más expresados en tumores más agresivos.
+
+```{r 11}  
+# Scatterplot para visualizar la relación entre la expresión de los genes seleccionados y el puntaje de riesgo
+featurePlot(x = mat[, top_genes], 
+            y = clinical$MP_score, 
+            plot = "scatter",
+            auto.key = list(columns = 2))
+``` 
+
+Este gráfico de dispersión (scatter plot) muestra la relación entre la expresión de los genes MYBL2, SHCBP1, AURKA, MCM10 y CENPE con respecto a la variable continua del score de riesgo de MammaPrint.
+
+Se observa que a mayor expresión del gen, mayor es el score de riesgo. Aunque hay variabilidad, la mayoría de los puntos siguen una tendencia ascendente, lo que indica una correlación positiva entre la expresión génica y el riesgo de recurrencia de cáncer de mama. Esto, una vez más, sugiere que estos genes podrían ser biomarcadores útiles para predecir el riesgo de recurrencia en pacientes con cáncer de mama. 
+
+```{r 12, results="hide", message=FALSE, warning=FALSE} 
+### Filtrado de las variables
+
+# Creación de variables dummy a partir de la variable de riesgo
+newMat <- cbind(riesgo, mat)
+dumVar <- dummyVars(riesgo ~ ., data = newMat)
+dummy <- predict(dumVar, newdata = newMat)
+``` 
+
+Las variables dummy se utilizan para convertir variables categóricas en un formato numérico binario (0 y 1), lo cual es necesario para ciertos modelos estadísticos y de machine learning que no pueden manejar directamente variables categóricas.
+
+En este caso, no tiene sentido generar variables dummy con la matriz de expresión génica porque esta matriz no contiene variables categóricas que necesiten transformación, solo contiene valores numéricos continuos, que representan los niveles de expresión de los genes en diferentes muestras. Por esto no vamos a utilizar las variables dummy generadas en adelante.
+
+```{r 13, results="hide", message=FALSE, warning=FALSE}
+# Identificación de variables con varianza cero o casi cero
+nzv <- nearZeroVar(mat, saveMetrics = T)
+```
+```{r 14}
+# Contamos cuántas variables tienen varianza cero o casi cero
+sum(nzv$nzv)
+```
+```{r 15, results="hide", message=FALSE, warning=FALSE}
+# Filtramos la matriz eliminando las variables con varianza cero o casi cero
+filteredMat <- mat[ , -nzv$nzv]
+```
+
+Las variables con varianza cero o casi cero son aquellas que tienen muy poca variabilidad en sus valores, lo que significa que no aportan información útil para el análisis. Por lo tanto, es recomendable eliminarlas antes de realizar cualquier análisis estadístico o de machine learning. En este caso solo nos elimina 1. 
+
+```{r 16, results="hide", message=FALSE, warning=FALSE}
+# Identificación de variables altamente correlacionadas
+varCor <- cor(filteredMat)
+
+# Eliminamos variables con correlación mayor a 0.75
+highCorVar <- findCorrelation(varCor, cutoff = 0.75)
+filteredVar <- filteredMat[ , -highCorVar]
+
+# Recalculamos la matriz de correlaciones después del filtrado
+varCor2 <- cor(filteredVar)
+``` 
+```{r 17}
+# Resumen de las correlaciones restantes después del filtrado
+summary(varCor2[upper.tri(varCor2)])
+
+# Vemos las dimensiones de la matriz después del filtrado 
+dim(filteredVar)
+```
+
+Las variables altamente correlacionadas pueden causar problemas en algunos modelos de machine learning, ya que pueden reducir la capacidad de generalización del modelo. Por lo tanto, es importante identificar y eliminar estas variables antes de ajustar un modelo. Han bajado de 17497 variables a 12264 variables (5233 variables menos).
+
+```{r  18, results="hide", message=FALSE, warning=FALSE}
+saveRDS(filteredVar, "processed_data/filteredMat_MammaPrint.rds")
+saveRDS(clinical, "processed_data/clinical_info_MammaPrint.rds")
+saveRDS(riesgo, "processed_data/riesgo_MammaPrint.rds")
+```
+
+```{r 19}  
+sessionInfo()
+```
